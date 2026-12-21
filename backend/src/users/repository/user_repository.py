@@ -30,12 +30,23 @@ class UserRepository(BaseRepository[User, UserModel]):
     def __init__(self, db: AsyncSession = Depends(get_db)):
         super().__init__(model=User, schema=UserModel, db=db)
 
-    async def get_by_email(self, email: str) -> UserModel | None:
-        """Finds a single user by their email address."""
+    async def get_by_email(
+        self,
+        email: str,
+        include_deleted: bool = False,
+    ) -> UserModel | None:
+        """Finds a single user by their email address (case-insensitive)."""
+        normalized_email = email.strip().lower()
         result = await self.db.execute(
-            select(self.model).where(self.model.email == email),
+            select(self.model)
+            .where(func.lower(self.model.email) == normalized_email)
+            .order_by(
+                self.model.deleted_at.is_(None).desc(), self.model.id.asc()
+            )
+            .limit(1)
+            .execution_options(include_deleted=include_deleted),
         )
-        user = result.scalar_one_or_none()
+        user = result.scalars().first()
         if not user:
             return None
         return self.schema.model_validate(user)
