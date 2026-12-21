@@ -228,7 +228,6 @@ class WorkflowsExecutorService:
         request: GenerateTextRequest,
         authorization: str | None = None,
     ):
-        logger.info("authorization: %s", authorization)
         generate_content_config = types.GenerateContentConfig(
             temperature=request.config.temperature,
             top_p=0.95,

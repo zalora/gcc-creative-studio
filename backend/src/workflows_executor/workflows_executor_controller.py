@@ -16,6 +16,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header
 
+from src.auth.auth_guard import get_current_user
 from src.workflows_executor.dto.workflows_executor_dto import (
     EditImageRequest,
     GenerateAudioRequest,
@@ -31,6 +32,7 @@ from src.workflows_executor.workflows_executor_service import (
 router = APIRouter(
     prefix="/api/workflows-executor",
     tags=["Workflows Executor"],
+    dependencies=[Depends(get_current_user)],
     responses={404: {"description": "Not found"}},
 )
 
