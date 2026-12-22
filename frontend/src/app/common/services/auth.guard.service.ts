@@ -23,19 +23,17 @@ import {
   UrlTree,
 } from '@angular/router';
 import {AuthService} from './auth.service';
-import {canActivateWithSilentRenewal} from './auth-token.utils';
-import {LoadingService} from './loading.service';
 import {UserService} from './user.service';
 import {UserRolesEnum} from '../models/user.model';
 import {isPlatformBrowser} from '@angular/common';
-import {Observable} from 'rxjs';
+import {Observable, of} from 'rxjs';
 
+const LOGIN_ROUTE = '/login';
 @Injectable({
   providedIn: 'root',
 })
 export class AuthGuardService implements CanActivate {
   private platformId = inject(PLATFORM_ID);
-  private loadingService = inject(LoadingService);
 
   constructor(
     private authService: AuthService,
@@ -55,18 +53,18 @@ export class AuthGuardService implements CanActivate {
       // --- SERVER SIDE ---
       // Allow navigation to render the basic app shell.
       // The client will verify localStorage and redirect if necessary.
+      console.log(
+        'AuthGuard (SSR): Allowing shell render. Client will verify auth.',
+      );
       return true;
     }
 
-    return canActivateWithSilentRenewal(
-      this.authService,
-      this.loadingService,
-      state?.url ?? '',
-      () => this.hasRequiredRoles(route),
-    );
-  }
+    // --- BROWSER SIDE ---
+    if (!this.authService.isLoggedIn()) {
+      void this.router.navigate([LOGIN_ROUTE]);
+      return false;
+    }
 
-  private hasRequiredRoles(route: ActivatedRouteSnapshot): boolean {
     const requiredRoles = route.data?.['requiredRoles'] as UserRolesEnum[];
     if (requiredRoles && requiredRoles.length > 0) {
       const userDetails = this.userService.getUserDetails();

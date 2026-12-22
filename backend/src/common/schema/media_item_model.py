@@ -12,12 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Mapping
 import datetime
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 from sqlalchemy import (
     Boolean,
@@ -83,12 +82,7 @@ class AssetRoleEnum(str, Enum):
         "image_reference_asset"  # An input for R2V with asset type
     )
     VIDEO_REFERENCE = "video_reference"  # Video used as omni input reference
-    # Legacy: kept to read historical records; rejected for new video
-    # generation requests.
-    AUDIO_REFERENCE = "audio_reference"
-    YOUTUBE_VIDEO_REFERENCE = (
-        "youtube_video_reference"  # YouTube video used as input reference
-    )
+    AUDIO_REFERENCE = "audio_reference"  # Audio used as omni input reference
 
 
 class SourceAssetLink(BaseModel):
@@ -125,7 +119,7 @@ class SourceMediaItemLink(BaseModel):
     media_item_id: int
     """The ID of the source MediaItemModel in the 'media_library' collection."""
 
-    media_index: int = Field(ge=0)
+    media_index: int
     """The index of the specific image within the parent's `gcs_uris` list."""
 
     role: AssetRoleEnum
@@ -136,7 +130,6 @@ class SourceMediaItemLink(BaseModel):
         populate_by_name=True,
         from_attributes=True,
         alias_generator=to_camel,
-        extra="forbid",
     )
 
 
@@ -150,10 +143,6 @@ class MediaItem(Base):
         ForeignKey("workspaces.id"),
         nullable=False,
     )
-    folder_id: Mapped[int | None] = mapped_column(
-        ForeignKey("folders.id", ondelete="SET NULL"),
-        nullable=True,
-    )
     user_email: Mapped[str] = mapped_column(String, nullable=False)
     user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id"),
@@ -165,12 +154,6 @@ class MediaItem(Base):
     )
 
     # Common fields
-    titles: Mapped[list[str] | None] = mapped_column(
-        ARRAY(String), default=[], nullable=True
-    )
-    descriptions: Mapped[list[str] | None] = mapped_column(
-        ARRAY(String), default=[], nullable=True
-    )
     prompt: Mapped[str | None] = mapped_column(String, nullable=True)
     original_prompt: Mapped[str | None] = mapped_column(String, nullable=True)
     rewritten_prompt: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -236,50 +219,6 @@ class MediaItem(Base):
         nullable=True,
     )
 
-    # Revision stack & promotion lineage
-    revision_root_id: Mapped[int | None] = mapped_column(
-        ForeignKey("media_items.id", ondelete="SET NULL"),
-        index=True,
-        nullable=True,
-    )
-    revision_parent_id: Mapped[int | None] = mapped_column(
-        ForeignKey("media_items.id", ondelete="SET NULL"),
-        index=True,
-        nullable=True,
-    )
-    revision_number: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=1,
-        server_default="1",
-    )
-    promoted_from_media_item_id: Mapped[int | None] = mapped_column(
-        ForeignKey("media_items.id", ondelete="SET NULL"),
-        index=True,
-        nullable=True,
-    )
-    promoted_from_root_id: Mapped[int | None] = mapped_column(
-        ForeignKey("media_items.id", ondelete="SET NULL"),
-        index=True,
-        nullable=True,
-    )
-
-    # Nano Banana 3 metadata persistence
-    batch_id: Mapped[str | None] = mapped_column(
-        String,
-        index=True,
-        nullable=True,
-    )
-    background_mode: Mapped[str | None] = mapped_column(String, nullable=True)
-    output_format: Mapped[str | None] = mapped_column(String, nullable=True)
-    thinking_level: Mapped[str | None] = mapped_column(String, nullable=True)
-    ultra_high_reference_detail: Mapped[bool | None] = mapped_column(
-        Boolean, nullable=True
-    )
-    image_search: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    url_context: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    has_alpha: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True),
         insert_default=func.now(),
@@ -311,18 +250,12 @@ class MediaItemModel(BaseDocument):
     workspace_id: int = Field(
         description="Foreign key (ID) to the 'workspaces' collection this creation belongs to.",
     )
-    folder_id: int | None = Field(
-        default=None,
-        description="Foreign key (ID) to the 'folders' collection this creation belongs to.",
-    )
     user_email: str
     user_id: int | None = None  # TODO: Change to 'required' in the future
     mime_type: MimeTypeEnum
     model: GenerationModelEnum | str
 
     # Common fields across media types
-    titles: list[str] | None = Field(default_factory=list)
-    descriptions: list[str] | None = Field(default_factory=list)
     prompt: str | None = None
     original_prompt: str | None = None
     rewritten_prompt: str | None = None
@@ -352,26 +285,6 @@ class MediaItemModel(BaseDocument):
     A list that describes the 'recipe' of generated inputs used to create this
     media item. It links to parent items from the 'media_library' collection.
     """
-
-    @field_validator("source_media_items", mode="before")
-    @classmethod
-    def _strip_unknown_source_media_link_keys(cls, value: Any) -> Any:
-        if not isinstance(value, list):
-            return value
-        allowed: set[str] = set()
-        for fname, finfo in SourceMediaItemLink.model_fields.items():
-            allowed.add(fname)
-            if finfo.alias:
-                allowed.add(finfo.alias)
-            allowed.add(to_camel(fname))
-        return [
-            (
-                {k: v for k, v in item.items() if k in allowed}
-                if isinstance(item, Mapping)
-                else item
-            )
-            for item in value
-        ]
 
     gcs_uris: Annotated[
         list[str],
@@ -420,24 +333,5 @@ class MediaItemModel(BaseDocument):
         default=None,
         description="The ID of the template used to generate this item, if any.",
     )
-    revision_root_id: int | None = None
-    revision_parent_id: int | None = None
-    revision_number: int = 1
-    promoted_from_media_item_id: int | None = None
-    promoted_from_root_id: int | None = None
-    batch_id: str | None = None
-    background_mode: str | None = None
-    output_format: str | None = None
-    thinking_level: str | None = None
-    ultra_high_reference_detail: bool | None = None
-    image_search: bool | None = None
-    url_context: bool | None = None
-    has_alpha: bool | None = None
     deleted_at: datetime.datetime | None = None
     deleted_by: int | None = None
-
-    @field_validator("revision_number", mode="before")
-    @classmethod
-    def default_revision_number(cls, v: int | None) -> int:
-        """Defaults unpopulated/None revision_number values to 1."""
-        return 1 if v is None else v

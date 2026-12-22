@@ -20,31 +20,32 @@ import {
   ActivatedRouteSnapshot,
   RouterStateSnapshot,
   UrlTree,
+  Router,
 } from '@angular/router';
 import {isPlatformBrowser} from '@angular/common';
 import {Observable} from 'rxjs';
 import {UserService} from '../common/services/user.service';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {AuthService} from '../common/services/auth.service';
-import {canActivateWithSilentRenewal} from '../common/services/auth-token.utils';
-import {LoadingService} from '../common/services/loading.service';
 import {handleErrorSnackbar} from '../utils/handleMessageSnackbar';
+
+const LOGIN_ROUTE = '/login';
 
 @Injectable({
   providedIn: 'root',
 })
 export class AdminAuthGuard implements CanActivate {
   private platformId = inject(PLATFORM_ID);
-  private loadingService = inject(LoadingService);
 
   constructor(
     private authService: AuthService,
+    private router: Router,
     private userService: UserService,
     private _snackBar: MatSnackBar,
   ) {}
 
   canActivate(
-    _route: ActivatedRouteSnapshot,
+    route: ActivatedRouteSnapshot,
     state: RouterStateSnapshot,
   ):
     | Observable<boolean | UrlTree>
@@ -55,37 +56,41 @@ export class AdminAuthGuard implements CanActivate {
       // --- SERVER SIDE ---
       // Allow navigation to render the basic app shell.
       // The client will verify localStorage and redirect if necessary.
+      console.log(
+        'AuthGuard (SSR): Allowing shell render. Client will verify auth.',
+      );
       return true;
     }
 
-    return canActivateWithSilentRenewal(
-      this.authService,
-      this.loadingService,
-      state?.url ?? '',
-      () => this.isAdmin(),
-    );
-  }
+    // --- BROWSER SIDE ---
+    if (!this.authService.isLoggedIn()) {
+      void this.router.navigate([LOGIN_ROUTE]);
+      return false;
+    }
 
-  private isAdmin(): boolean {
     const userDetails = this.userService.getUserDetails(); // Get user details from localStorage
     const userEmail = userDetails?.email?.toLowerCase();
 
     if (userEmail && this.authService.isUserAdmin()) {
       return true; // User is authenticated and email is in the allowed list
+    } else {
+      // User is not authenticated or not an allowed admin
+      console.warn('Access denied to admin area.');
+
+      handleErrorSnackbar(
+        this._snackBar,
+        {
+          message: `Access Denied: Your email (${userEmail}) is not authorized or login session expired.`,
+        },
+        'Access Denied',
+      );
+
+      // Use async logout and navigate *after* logout completes
+      void this.authService.logout().then(() => {
+        console.log('Forced logout due to DEV email restriction complete.');
+        // Navigation is handled by the logout method itself
+      });
+      return false; // Prevent navigation
     }
-    // User is not authenticated or not an allowed admin
-    console.warn('Access denied to admin area.');
-
-    handleErrorSnackbar(
-      this._snackBar,
-      {
-        message: `Access Denied: Your email (${userEmail}) is not authorized or login session expired.`,
-      },
-      'Access Denied',
-    );
-
-    // Automatic sign-out (not user-initiated): keeps Google silent sign-in on.
-    void this.authService.expireSession();
-    return false; // Prevent navigation
   }
 }

@@ -22,7 +22,6 @@ import {
   EMPTY,
   Observable,
   of,
-  Subject,
   Subscription,
   switchMap,
   take,
@@ -35,9 +34,6 @@ import {
   GenerateUploadUrlResponse,
 } from '../../models/brand-guideline.model';
 import {JobStatus} from '../../models/media-item.model';
-import {IdentityUser} from '../../../services/workspace/workspace-state.service';
-
-const USER_DETAILS_STORAGE_KEY = 'USER_DETAILS';
 
 @Injectable({
   providedIn: 'root',
@@ -53,79 +49,8 @@ export class BrandGuidelineService {
 
   private readonly cachedBrandGuidelineSubject =
     new BehaviorSubject<BrandGuidelineModel | null>(null);
-  private readonly workspaceGuidelineCache = new Map<
-    number,
-    BrandGuidelineModel | null
-  >();
-  private cacheEpoch = 0;
-  private boundUserKey: string | null = null;
-  private lastRawStorageUser: string | null = null;
-  private readonly cacheClearedSubject = new Subject<void>();
-  readonly cacheCleared$ = this.cacheClearedSubject.asObservable();
 
-  constructor(private http: HttpClient) {
-    this.lastRawStorageUser = this.readRawStorageUser();
-    if (this.lastRawStorageUser) {
-      this.boundUserKey = this.parseUserKey(this.lastRawStorageUser);
-    }
-  }
-
-  private readRawStorageUser(): string | null {
-    if (typeof localStorage === 'undefined') {
-      return null;
-    }
-    try {
-      return localStorage.getItem(USER_DETAILS_STORAGE_KEY);
-    } catch {
-      return null;
-    }
-  }
-
-  private extractUserKey(user: IdentityUser): string | null {
-    if (!user) {
-      return null;
-    }
-    if (user.id !== undefined && user.id !== null) {
-      return String(user.id);
-    }
-    const email = user.email?.trim().toLowerCase();
-    return email || null;
-  }
-
-  private parseUserKey(raw: string | null): string | null {
-    if (!raw) {
-      return null;
-    }
-    try {
-      return this.extractUserKey(JSON.parse(raw) as IdentityUser);
-    } catch {
-      return null;
-    }
-  }
-
-  private transitionBoundUser(nextKey: string | null): void {
-    if (nextKey === this.boundUserKey) {
-      return;
-    }
-    this.boundUserKey = nextKey;
-    this.stopPolling();
-    this.clearActiveJob();
-    this.clearCache();
-  }
-
-  private reconcileStorageUser(): void {
-    const raw = this.readRawStorageUser();
-    if (raw === this.lastRawStorageUser) {
-      return;
-    }
-    this.lastRawStorageUser = raw;
-    this.transitionBoundUser(this.parseUserKey(raw));
-  }
-
-  syncUser(user: IdentityUser): void {
-    this.reconcileStorageUser();
-    this.transitionBoundUser(this.extractUserKey(user));
-  }
+  constructor(private http: HttpClient) {}
 
   private initiateUpload(
     workspaceId: number,
@@ -166,7 +91,6 @@ export class BrandGuidelineService {
     file: File,
     name: string,
   ): Observable<BrandGuidelineModel> {
-    this.reconcileStorageUser();
     this.clearCache();
     return this.initiateUpload(
       workspaceId,
@@ -190,18 +114,6 @@ export class BrandGuidelineService {
     );
   }
 
-  hasCachedWorkspaceGuideline(workspaceId: number): boolean {
-    this.reconcileStorageUser();
-    return this.workspaceGuidelineCache.has(workspaceId);
-  }
-
-  getCachedWorkspaceGuideline(
-    workspaceId: number,
-  ): BrandGuidelineModel | null | undefined {
-    this.reconcileStorageUser();
-    return this.workspaceGuidelineCache.get(workspaceId);
-  }
-
   /**
    * Fetches the brand guideline for a specific workspace.
    * @param workspaceId The ID of the workspace.
@@ -210,35 +122,16 @@ export class BrandGuidelineService {
   getBrandGuidelineForWorkspace(
     workspaceId: number,
   ): Observable<BrandGuidelineModel | null> {
-    this.reconcileStorageUser();
-    if (this.workspaceGuidelineCache.has(workspaceId)) {
-      return of(this.workspaceGuidelineCache.get(workspaceId) ?? null);
+    const cachedGuideline = this.cachedBrandGuidelineSubject.getValue();
+    if (cachedGuideline && cachedGuideline.workspaceId === workspaceId) {
+      return of(cachedGuideline);
     }
 
-    const requestEpoch = this.cacheEpoch;
     return this.http
       .get<BrandGuidelineModel>(`${this.apiUrl}/workspace/${workspaceId}`)
       .pipe(
-        tap(guideline => {
-          this.reconcileStorageUser();
-          if (
-            requestEpoch === this.cacheEpoch &&
-            guideline?.status !== JobStatus.PROCESSING
-          ) {
-            this.workspaceGuidelineCache.set(workspaceId, guideline);
-            this.cachedBrandGuidelineSubject.next(guideline);
-          }
-        }),
-        catchError((error: HttpErrorResponse) => {
-          this.reconcileStorageUser();
-          if (
-            requestEpoch === this.cacheEpoch &&
-            (error?.status === 404 || error?.status === 400)
-          ) {
-            this.workspaceGuidelineCache.set(workspaceId, null);
-          }
-          return of(null);
-        }),
+        tap(guideline => this.cachedBrandGuidelineSubject.next(guideline)),
+        catchError(() => of(null)),
       );
   }
 
@@ -247,12 +140,9 @@ export class BrandGuidelineService {
    * @param id The ID of the brand guideline to delete.
    */
   deleteBrandGuideline(id: number): Observable<void> {
-    this.reconcileStorageUser();
-    // Invalidate cache before and after deletion to close concurrent GET races.
+    // Invalidate cache on deletion.
     this.clearCache();
-    return this.http
-      .delete<void>(`${this.apiUrl}/${id}`)
-      .pipe(tap(() => this.clearCache()));
+    return this.http.delete<void>(`${this.apiUrl}/${id}`);
   }
 
   private pollBrandGuidelineJob(jobId: string) {
@@ -260,7 +150,6 @@ export class BrandGuidelineService {
     const maxAttempts = 120; // Poll for up to 10 minutes
 
     this.stopPolling();
-    const pollEpoch = this.cacheEpoch;
 
     this.pollingSubscription = timer(0, pollInterval)
       .pipe(
@@ -271,41 +160,17 @@ export class BrandGuidelineService {
           ),
         ),
         tap(job => {
-          this.reconcileStorageUser();
-          if (pollEpoch !== this.cacheEpoch) {
-            this.stopPolling();
-            return;
-          }
           this.activeBrandGuidelineJobSubject.next(job);
           if (
             job.status === JobStatus.COMPLETED ||
             job.status === JobStatus.FAILED
           ) {
-            // When the job is done, update or clear cached entry and notify subscribers.
-            this.cacheEpoch++;
-            if (
-              job.status === JobStatus.COMPLETED &&
-              typeof job.workspaceId === 'number'
-            ) {
-              this.workspaceGuidelineCache.set(job.workspaceId, job);
-              this.cacheClearedSubject.next();
-            } else if (
-              job.status === JobStatus.FAILED &&
-              typeof job.workspaceId === 'number'
-            ) {
-              this.workspaceGuidelineCache.delete(job.workspaceId);
-              this.cacheClearedSubject.next();
-            }
+            // When the job is done, cache the final result.
             this.cachedBrandGuidelineSubject.next(job);
             this.stopPolling();
           }
         }),
         catchError((error: HttpErrorResponse) => {
-          this.reconcileStorageUser();
-          if (pollEpoch !== this.cacheEpoch) {
-            this.stopPolling();
-            return EMPTY;
-          }
           const currentJob = this.activeBrandGuidelineJobSubject.getValue();
           if (currentJob) {
             this.activeBrandGuidelineJobSubject.next({
@@ -345,9 +210,6 @@ export class BrandGuidelineService {
    * Clears the in-memory cache for the brand guideline.
    */
   clearCache() {
-    this.cacheEpoch++;
-    this.workspaceGuidelineCache.clear();
     this.cachedBrandGuidelineSubject.next(null);
-    this.cacheClearedSubject.next();
   }
 }
