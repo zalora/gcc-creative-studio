@@ -14,14 +14,16 @@
 """Tests for User Service."""
 
 
+import datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 
 from src.users.dto.user_create_dto import UserUpdateRoleDto
-from src.users.user_model import UserRoleEnum
-from src.users.user_service import UserService
+from src.users.user_model import UserModel, UserRoleEnum
+from src.users.user_service import DISABLED_ACCOUNT_DETAIL, UserService
 
 
 @pytest.fixture(name="mock_user_repo")
@@ -55,9 +57,105 @@ class TestCreateUserIfNotExists:
 
         # Assertions
         assert result == mock_user
-        mock_user_repo.get_by_email.assert_called_once_with("user@example.com")
-        # Verify create was NOT called
+        mock_user_repo.get_by_email.assert_called_once_with(
+            "user@example.com", include_deleted=True
+        )
+        # Verify create and update were NOT called
         mock_user_repo.create.assert_not_called()
+        mock_user_repo.update.assert_not_called()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("existing_name", ["", "   "])
+    async def test_placeholder_user_backfills_name_on_first_login(
+        self, user_service, mock_user_repo, existing_name
+    ):
+        placeholder = UserModel(
+            id=99,
+            email="invited@example.com",
+            roles=[UserRoleEnum.USER],
+            name=existing_name,
+            picture="",
+        )
+        hydrated = UserModel(
+            id=99,
+            email="invited@example.com",
+            roles=[UserRoleEnum.USER],
+            name="Invited Colleague",
+            picture="",
+        )
+        mock_user_repo.get_by_email.return_value = placeholder
+        mock_user_repo.update.return_value = hydrated
+
+        result = await user_service.create_user_if_not_exists(
+            email="invited@example.com",
+            name="Invited Colleague",
+            picture="https://example.com/pic.png",
+        )
+
+        assert result == hydrated
+        mock_user_repo.update.assert_awaited_once_with(
+            99, {"name": "Invited Colleague"}
+        )
+        mock_user_repo.create.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_placeholder_user_ignores_whitespace_only_name(
+        self, user_service, mock_user_repo
+    ):
+        placeholder = UserModel(
+            id=100,
+            email="invited2@example.com",
+            roles=[UserRoleEnum.USER],
+            name="",
+            picture="",
+        )
+        mock_user_repo.get_by_email.return_value = placeholder
+
+        result = await user_service.create_user_if_not_exists(
+            email="Invited2@Example.com",
+            name="   ",
+            picture="",
+        )
+
+        assert result == placeholder
+        mock_user_repo.get_by_email.assert_called_once_with(
+            "invited2@example.com", include_deleted=True
+        )
+        mock_user_repo.update.assert_not_called()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("email", "raw_name", "expected_name"),
+        [
+            ("colleague@example.com", None, "colleague"),
+            ("colleague@example.com", "   ", "colleague"),
+            ("colleague@example.com", "A", "colleague"),
+            ("a@example.com", None, "User"),
+        ],
+    )
+    async def test_new_user_missing_or_short_name_uses_fallback(
+        self,
+        user_service,
+        mock_user_repo,
+        mock_user,
+        email,
+        raw_name,
+        expected_name,
+    ):
+        mock_user_repo.get_by_email.return_value = None
+        mock_user_repo.create.return_value = mock_user
+
+        result = await user_service.create_user_if_not_exists(
+            email=email,
+            name=raw_name,
+            picture="",
+        )
+
+        assert result == mock_user
+        called_args = mock_user_repo.create.call_args[0][0]
+        assert called_args["email"] == email
+        assert called_args["name"] == expected_name
+        assert called_args["roles"] == [UserRoleEnum.USER]
 
     @pytest.mark.anyio
     async def test_user_does_not_exist(
@@ -77,13 +175,106 @@ class TestCreateUserIfNotExists:
 
         # Assertions
         assert result == mock_user
-        mock_user_repo.get_by_email.assert_called_once_with("new@example.com")
+        mock_user_repo.get_by_email.assert_called_once_with(
+            "new@example.com", include_deleted=True
+        )
 
         # Verify create was called with correct data
         called_args = mock_user_repo.create.call_args[0][0]
         assert called_args["email"] == "new@example.com"
         assert called_args["name"] == "New User"
         assert called_args["roles"] == [UserRoleEnum.USER]
+
+    @pytest.mark.anyio
+    async def test_soft_deleted_user_raises_403(
+        self, user_service, mock_user_repo
+    ):
+        deleted_user = UserModel(
+            id=42,
+            email="deleted@example.com",
+            roles=[UserRoleEnum.USER],
+            name="Deleted User",
+            deleted_at=datetime.datetime.now(datetime.UTC),
+        )
+        mock_user_repo.get_by_email.return_value = deleted_user
+
+        with pytest.raises(HTTPException) as exc_info:
+            await user_service.create_user_if_not_exists(
+                email="deleted@example.com",
+                name="Deleted User",
+                picture="",
+            )
+
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.detail == DISABLED_ACCOUNT_DETAIL
+        mock_user_repo.get_by_email.assert_called_once_with(
+            "deleted@example.com", include_deleted=True
+        )
+        mock_user_repo.create.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_integrity_error_race_returns_active_user(
+        self, user_service, mock_user_repo, mock_user
+    ):
+        mock_user_repo.get_by_email.side_effect = [None, mock_user]
+        mock_user_repo.create.side_effect = IntegrityError(
+            "INSERT", {}, Exception("duplicate key")
+        )
+
+        result = await user_service.create_user_if_not_exists(
+            email="user@example.com",
+            name="Regular User",
+            picture="",
+        )
+
+        assert result == mock_user
+        mock_user_repo.db.rollback.assert_awaited_once()
+        assert mock_user_repo.get_by_email.call_count == 2
+
+    @pytest.mark.anyio
+    async def test_integrity_error_race_raises_403_for_soft_deleted_user(
+        self, user_service, mock_user_repo
+    ):
+        deleted_user = UserModel(
+            id=43,
+            email="deleted@example.com",
+            roles=[UserRoleEnum.USER],
+            name="Deleted User",
+            deleted_at=datetime.datetime.now(datetime.UTC),
+        )
+        mock_user_repo.get_by_email.side_effect = [None, deleted_user]
+        mock_user_repo.create.side_effect = IntegrityError(
+            "INSERT", {}, Exception("duplicate key")
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await user_service.create_user_if_not_exists(
+                email="deleted@example.com",
+                name="Deleted User",
+                picture="",
+            )
+
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.detail == DISABLED_ACCOUNT_DETAIL
+        mock_user_repo.db.rollback.assert_awaited_once()
+
+    @pytest.mark.anyio
+    async def test_integrity_error_reraises_when_user_still_missing(
+        self, user_service, mock_user_repo
+    ):
+        mock_user_repo.get_by_email.side_effect = [None, None]
+        mock_user_repo.create.side_effect = IntegrityError(
+            "INSERT", {}, Exception("other constraint")
+        )
+
+        with pytest.raises(IntegrityError):
+            await user_service.create_user_if_not_exists(
+                email="broken@example.com",
+                name="Broken User",
+                picture="",
+            )
+
+        mock_user_repo.db.rollback.assert_awaited_once()
 
 
 class TestGetUserById:

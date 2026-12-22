@@ -14,7 +14,7 @@
 
 import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -44,6 +44,10 @@ class UnifiedGalleryView(Base):
         nullable=False,
     )
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    folder_id: Mapped[int | None] = mapped_column(
+        ForeignKey("folders.id"),
+        nullable=True,
+    )
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True)
     )
@@ -52,9 +56,14 @@ class UnifiedGalleryView(Base):
         primary_key=True,
     )  # 'media_item' or 'source_asset'
     status: Mapped[str | None] = mapped_column(String)
+    is_latest_revision: Mapped[bool] = mapped_column(Boolean)
     workspace_name: Mapped[str | None] = mapped_column(String)
+    workspace_scope: Mapped[str | None] = mapped_column(String)
+    workspace_owner_id: Mapped[int | None] = mapped_column(Integer)
     user_picture: Mapped[str | None] = mapped_column(String)
     user_email: Mapped[str | None] = mapped_column(String)
+    titles: Mapped[list[str] | None] = mapped_column(ARRAY(String))
+    descriptions: Mapped[list[str] | None] = mapped_column(ARRAY(String))
 
     # Unified arrays for display
     gcs_uris: Mapped[list[str]] = mapped_column(ARRAY(String))
