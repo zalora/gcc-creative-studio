@@ -39,6 +39,10 @@ resource "google_sql_database_instance" "default" {
     edition           = length(regexall("^db-perf-optimized", var.db_tier)) > 0 ? "ENTERPRISE_PLUS" : "ENTERPRISE"
     availability_type = var.db_availability_type
 
+    # Block deletion at the Cloud SQL API level as well (gcloud, console),
+    # not only through Terraform's own deletion_protection flag.
+    deletion_protection_enabled = var.deletion_protection
+
     # Enable IAM Authentication for better security
     database_flags {
       name  = "cloudsql.iam_authentication"

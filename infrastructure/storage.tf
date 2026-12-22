@@ -8,6 +8,7 @@ module "database" {
   environment     = var.environment
   db_tier         = var.db_tier
   db_availability_type = var.db_availability_type
+  deletion_protection  = true
 
   vpc_id = module.network.network_id
 
