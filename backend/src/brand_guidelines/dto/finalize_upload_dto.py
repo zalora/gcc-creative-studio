@@ -13,13 +13,11 @@
 # limitations under the License.
 
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 
 class FinalizeUploadDto(BaseModel):
     """Request body to finalize an upload and start processing."""
-
-    model_config = ConfigDict(extra="forbid")
 
     name: str = Field(
         min_length=3,

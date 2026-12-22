@@ -26,12 +26,8 @@ import {
   LightingEnum,
   ColorAndToneEnum,
   CompositionEnum,
+  GenerationModelEnum,
 } from '../../../fun-templates/media-template.model';
-import {
-  MODEL_CONFIGS,
-  isNanoBanana3Model,
-  normalizeImageModelId,
-} from '../../../common/config/model-config';
 import {MatChipInputEvent} from '@angular/material/chips';
 import {Subscription} from 'rxjs';
 
@@ -50,20 +46,14 @@ export class MediaTemplateFormComponent implements OnInit, OnDestroy {
   colorsAndTones = Object.values(ColorAndToneEnum);
   compositions = Object.values(CompositionEnum);
 
-  imageModels: Array<{value: string; label: string}> = MODEL_CONFIGS.filter(
-    m => m.type === 'IMAGE',
-  ).map(m => ({
-    value: m.value,
-    label: m.viewValue.replace(/\s+/g, ' ').trim(),
-  }));
-  videoModels: Array<{value: string; label: string}> = MODEL_CONFIGS.filter(
-    m => m.type === 'VIDEO',
-  ).map(m => ({
-    value: m.value,
-    label: m.viewValue.replace(/\s+/g, ' ').trim(),
-  }));
+  imageModels: GenerationModelEnum[] = Object.values(
+    GenerationModelEnum,
+  ).filter(model => model.includes('image'));
+  videoModels: GenerationModelEnum[] = Object.values(
+    GenerationModelEnum,
+  ).filter(model => model.startsWith('veo'));
 
-  filteredGenerationModels: Array<{value: string; label: string}> = [];
+  filteredGenerationModels: GenerationModelEnum[] = [];
   private mimeTypeSubscription!: Subscription;
 
   constructor(
@@ -97,11 +87,7 @@ export class MediaTemplateFormComponent implements OnInit, OnDestroy {
       ),
       generationParameters: this.fb.group({
         prompt: [params.prompt],
-        model: [
-          params.model && isNanoBanana3Model(params.model)
-            ? normalizeImageModelId(params.model)
-            : params.model,
-        ],
+        model: [params.model],
         aspectRatio: [params.aspectRatio],
         style: [params.style],
         lighting: [params.lighting],
@@ -127,17 +113,14 @@ export class MediaTemplateFormComponent implements OnInit, OnDestroy {
 
   updateFilteredModels(): void {
     const mimeType = this.form.get('mimeType')?.value;
-    const base =
-      mimeType === MimeTypeEnum.IMAGE
-        ? this.imageModels
-        : mimeType === MimeTypeEnum.VIDEO
-          ? this.videoModels
-          : [];
-    const cur = this.form.get('generationParameters.model')?.value;
-    this.filteredGenerationModels =
-      cur && !base.some(o => o.value === cur)
-        ? [...base, {value: cur, label: `${cur} (Legacy)`}]
-        : base;
+    if (mimeType === MimeTypeEnum.IMAGE) {
+      this.filteredGenerationModels = this.imageModels;
+    } else if (mimeType === MimeTypeEnum.VIDEO) {
+      this.filteredGenerationModels = this.videoModels;
+    } else {
+      // For other types like audio, there are no models yet.
+      this.filteredGenerationModels = [];
+    }
   }
 
   get tags(): FormArray {

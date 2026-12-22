@@ -14,67 +14,22 @@
  * limitations under the License.
  */
 
-import {
-  Component,
-  OnDestroy,
-  OnInit,
-  computed,
-  inject,
-  signal,
-} from '@angular/core';
-import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
+import {Component, OnInit, OnDestroy} from '@angular/core';
 import {MatDialog} from '@angular/material/dialog';
 import {MatSnackBar} from '@angular/material/snack-bar';
 import {ActivatedRoute} from '@angular/router';
-import {distinctUntilChanged, skip, Subscription} from 'rxjs';
-import {AuthService} from '../../common/services/auth.service';
-import {WorkspaceStateService} from '../../services/workspace/workspace-state.service';
 import {
   handleErrorSnackbar,
   handleSuccessSnackbar,
 } from '../../utils/handleMessageSnackbar';
 import {RunWorkflowModalComponent} from '../workflow-editor/run-workflow-modal/run-workflow-modal.component';
-import {
-  isNonTerminalRunStatus,
-  NodeTypes,
-  QUEUE_REASON_LABELS,
-  QueueReason,
-  WorkflowModel,
-  WorkflowRunStatus,
-  WorkflowRunStatusEnum,
-  WorkflowRunSummary,
-  WorkflowStep,
-} from '../workflow.models';
+import {NodeTypes} from '../workflow.models';
 import {WorkflowService} from '../workflow.service';
+import {WorkflowExecutionPollingService} from './workflow-execution-polling.service';
+import {Subscription} from 'rxjs';
 import {BatchExecutionModalComponent} from './batch-execution-modal/batch-execution-modal.component';
 import {ExecutionDetailsModalComponent} from './execution-details-modal/execution-details-modal.component';
-import {WorkflowExecutionPollingService} from './workflow-execution-polling.service';
-
-export interface ExecutionRunRowViewModel {
-  id: string;
-  status: WorkflowRunStatus;
-  statusLabel: string;
-  queuePositionLabel: string | null;
-  queueReasonLabel: string | null;
-  attemptCount: number;
-  startedAt: string | null;
-  durationSeconds: number | null;
-  lastErrorCategory: string | null;
-  lastErrorDetail: string | null;
-  canResume: boolean;
-  canCancel: boolean;
-  snapshotQueryParams: Record<string, string>;
-  raw: WorkflowRunSummary;
-}
-
-const RUN_STATUS_LABELS: Record<string, string> = {
-  [WorkflowRunStatusEnum.QUEUED]: 'Queued',
-  [WorkflowRunStatusEnum.RUNNING]: 'Running',
-  [WorkflowRunStatusEnum.STEP_FAILED]: 'Retrying Step',
-  [WorkflowRunStatusEnum.NEEDS_ATTENTION]: 'Needs Attention',
-  [WorkflowRunStatusEnum.COMPLETED]: 'Completed',
-  [WorkflowRunStatusEnum.CANCELED]: 'Canceled',
-};
+import {AuthService} from '../../common/services/auth.service';
 
 @Component({
   selector: 'app-execution-history',
@@ -82,36 +37,11 @@ const RUN_STATUS_LABELS: Record<string, string> = {
   styleUrls: ['./execution-history.component.scss'],
 })
 export class ExecutionHistoryComponent implements OnInit, OnDestroy {
-  private readonly pageSize = 20;
-  private pollingSubscription: Subscription | null = null;
-
-  readonly workflowId = signal<string | null>(null);
-  readonly workflow = signal<WorkflowModel | null>(null);
-  readonly runs = signal<WorkflowRunSummary[]>([]);
-  /** Alias for `runs` to keep backwards compatibility with existing specs/callers. */
-  readonly executions = this.runs;
-  readonly isLoading = signal<boolean>(false);
-  readonly nextPageToken = signal<string | null>(null);
-  readonly currentOffset = signal<number>(0);
-  readonly selectedStatus = signal<string>('ALL');
-  readonly canRunBatch = signal<boolean>(false);
-  /** Workspace the listed runs belong to; runs are not fetched while null. */
-  private readonly activeWorkspaceId = signal<number | null>(null);
-
-  readonly returnUrl = computed<string>(() => {
-    const id = this.workflowId();
-    return id ? `/workflows/${id}/executions` : '/workflows';
-  });
-
-  readonly editorQueryParams = computed<Record<string, string>>(() => ({
-    returnUrl: this.returnUrl(),
-  }));
-
-  readonly runRows = computed<ExecutionRunRowViewModel[]>(() => {
-    const retUrl = this.returnUrl();
-    return this.runs().map(run => this.toRunRowViewModel(run, retUrl));
-  });
-
+  workflowId: string | null = null;
+  workflow: any | null = null;
+  executions: any[] = [];
+  isLoading = false;
+  nextPageToken: string | null = null;
   displayedColumns: string[] = [
     'status',
     'id',
@@ -119,6 +49,8 @@ export class ExecutionHistoryComponent implements OnInit, OnDestroy {
     'duration',
     'actions',
   ];
+  selectedStatus = 'ALL';
+  private pollingSubscription: Subscription | null = null;
 
   constructor(
     private route: ActivatedRoute,
@@ -127,41 +59,14 @@ export class ExecutionHistoryComponent implements OnInit, OnDestroy {
     private dialog: MatDialog,
     private snackBar: MatSnackBar,
     public authService: AuthService,
-  ) {
-    this.canRunBatch.set(
-      Boolean(
-        this.authService?.isUserAdmin?.() ||
-          this.authService?.isUserWorkflows?.(),
-      ),
-    );
-    const workspaceState = inject(WorkspaceStateService);
-    this.activeWorkspaceId.set(workspaceState.getActiveWorkspaceId());
-    // Skip the current value: the initial load is driven by the route params.
-    workspaceState.activeWorkspaceId$
-      .pipe(distinctUntilChanged(), skip(1), takeUntilDestroyed())
-      .subscribe(workspaceId => {
-        this.activeWorkspaceId.set(workspaceId);
-        this.reloadForWorkspaceChange();
-      });
-  }
-
-  /** Drops runs and paging from the previous workspace and reloads. */
-  private reloadForWorkspaceChange(): void {
-    this.stopPolling();
-    this.runs.set([]);
-    this.currentOffset.set(0);
-    this.nextPageToken.set(null);
-    this.isLoading.set(false);
-    this.loadRuns(true);
-  }
+  ) {}
 
   ngOnInit(): void {
     this.route.paramMap.subscribe(params => {
-      const id = params.get('id');
-      this.workflowId.set(id);
-      if (id) {
+      this.workflowId = params.get('id');
+      if (this.workflowId) {
         this.loadWorkflow();
-        this.loadRuns(true);
+        this.loadExecutions(true);
       }
     });
   }
@@ -171,11 +76,10 @@ export class ExecutionHistoryComponent implements OnInit, OnDestroy {
   }
 
   loadWorkflow(): void {
-    const id = this.workflowId();
-    if (!id) return;
-    this.workflowService.getWorkflowById(id).subscribe({
+    if (!this.workflowId) return;
+    this.workflowService.getWorkflowById(this.workflowId).subscribe({
       next: workflow => {
-        this.workflow.set(workflow as WorkflowModel);
+        this.workflow = workflow;
       },
       error: err => {
         console.error('Failed to load workflow details', err);
@@ -184,198 +88,109 @@ export class ExecutionHistoryComponent implements OnInit, OnDestroy {
     });
   }
 
-  loadRuns(reset = false): void {
-    const id = this.workflowId();
-    const workspaceId = this.activeWorkspaceId();
-    if (!id || workspaceId === null || this.isLoading()) return;
+  loadExecutions(reset = false): void {
+    if (!this.workflowId || this.isLoading) return;
 
-    this.isLoading.set(true);
-    const offset = reset ? 0 : this.currentOffset();
+    this.isLoading = true;
+    const pageToken = reset ? undefined : this.nextPageToken || undefined;
 
     this.workflowService
-      .getRuns(id, workspaceId, this.pageSize, offset, this.selectedStatus())
+      .getExecutions(this.workflowId, 20, pageToken, this.selectedStatus)
       .subscribe({
         next: response => {
-          // A workspace switch happened while this page was loading.
-          if (workspaceId !== this.activeWorkspaceId()) return;
-          const incomingRuns = response?.data ?? response?.runs ?? [];
           if (reset) {
-            this.runs.set(incomingRuns);
+            this.executions = response.executions;
           } else {
-            this.runs.set([...this.runs(), ...incomingRuns]);
+            this.executions = [...this.executions, ...response.executions];
           }
-          const nextOffset = offset + incomingRuns.length;
-          this.currentOffset.set(nextOffset);
-          const totalCount = response?.count ?? null;
-          const explicitToken =
-            response?.next_page_token ??
-            response?.nextPageToken ??
-            response?.nextPageCursor ??
-            null;
-          const hasMoreByCount =
-            totalCount !== null &&
-            nextOffset < totalCount &&
-            incomingRuns.length > 0;
-          this.nextPageToken.set(
-            explicitToken ?? (hasMoreByCount ? String(nextOffset) : null),
-          );
-          this.isLoading.set(false);
+          this.nextPageToken = response.next_page_token || null;
+          this.isLoading = false;
 
-          this.checkAndStartPolling(this.runs());
+          // Check if we need to start polling
+          this.checkAndStartPolling(this.executions);
         },
         error: err => {
-          console.error('Failed to load workflow runs', err);
-          if (workspaceId !== this.activeWorkspaceId()) return;
-          this.isLoading.set(false);
+          console.error('Failed to load executions', err);
+          this.isLoading = false;
         },
       });
   }
 
-  /** Alias for `loadRuns` for backwards compatibility. */
-  loadExecutions(reset = false): void {
-    this.loadRuns(reset);
-  }
-
   loadMore(): void {
-    if (this.nextPageToken()) {
-      this.loadRuns(false);
+    if (this.nextPageToken) {
+      this.loadExecutions(false);
     }
   }
 
-  onStatusChange(newStatus?: string): void {
-    if (newStatus !== undefined) {
-      this.selectedStatus.set(newStatus);
-    }
-    this.loadRuns(true);
+  onStatusChange(): void {
+    this.loadExecutions(true);
   }
 
-  openDetails(runId: string, openResumeForm = false): void {
-    const id = this.workflowId();
-    if (!id) return;
+  openDetails(executionId: string): void {
+    if (!this.workflowId) return;
 
-    const dialogRef = this.dialog.open(ExecutionDetailsModalComponent, {
-      width: '840px',
-      maxWidth: '92vw',
+    this.dialog.open(ExecutionDetailsModalComponent, {
+      width: '800px',
+      maxWidth: '90vw',
       maxHeight: '90vh',
       data: {
-        workflowId: id,
-        runId,
-        executionId: runId,
-        openResumeForm,
+        workflowId: this.workflowId,
+        executionId: executionId,
       },
       panelClass: 'execution-details-modal',
-    });
-
-    dialogRef.afterClosed().subscribe(result => {
-      if (result?.updated) {
-        this.loadRuns(true);
-      }
-    });
-  }
-
-  resumeRun(runId: string, event?: Event): void {
-    event?.stopPropagation();
-    const id = this.workflowId();
-    if (!id) return;
-
-    this.workflowService.resumeRun(id, runId).subscribe({
-      next: () => {
-        handleSuccessSnackbar(this.snackBar, 'Workflow run resumed!');
-        this.loadRuns(true);
-      },
-      error: err => {
-        if (err?.status === 422) {
-          this.openDetails(runId, true);
-          return;
-        }
-        handleErrorSnackbar(this.snackBar, err, 'Resume workflow run');
-      },
-    });
-  }
-
-  cancelRun(runId: string, event?: Event): void {
-    event?.stopPropagation();
-    const id = this.workflowId();
-    if (!id) return;
-
-    this.workflowService.cancelRun(id, runId).subscribe({
-      next: () => {
-        handleSuccessSnackbar(this.snackBar, 'Workflow run canceled.');
-        this.loadRuns(true);
-      },
-      error: err => {
-        handleErrorSnackbar(this.snackBar, err, 'Cancel workflow run');
-      },
     });
   }
 
   openBatchExecution(): void {
-    const id = this.workflowId();
-    if (!id) return;
+    if (!this.workflowId) return;
 
-    const currentWorkflow = this.workflow();
-    if (!currentWorkflow) {
-      this.workflowService.getWorkflowById(id).subscribe({
-        next: wf => {
-          const workflowModel = wf as WorkflowModel;
-          this.workflow.set(workflowModel);
-          this.openBatchDialog(workflowModel);
-        },
-        error: err => {
-          handleErrorSnackbar(this.snackBar, err, 'Load workflow');
-        },
+    // Ensure workflow is loaded
+    if (!this.workflow) {
+      this.workflowService.getWorkflowById(this.workflowId).subscribe(wf => {
+        this.workflow = wf;
+        this.openBatchDialog();
       });
     } else {
-      this.openBatchDialog(currentWorkflow);
+      this.openBatchDialog();
     }
   }
 
-  private openBatchDialog(workflow: WorkflowModel): void {
-    const dialogRef = this.dialog.open(BatchExecutionModalComponent, {
+  private openBatchDialog(): void {
+    this.dialog.open(BatchExecutionModalComponent, {
       width: '900px',
       maxWidth: '95vw',
       maxHeight: '90vh',
       data: {
-        workflow,
+        workflow: this.workflow,
       },
       panelClass: 'batch-execution-modal',
-    });
-
-    dialogRef.afterClosed().subscribe(() => {
-      this.loadRuns(true);
     });
   }
 
   runWorkflow(): void {
-    const id = this.workflowId();
-    if (!id || this.isLoading()) return;
+    if (!this.workflowId || this.isLoading) return;
 
-    const currentWorkflow = this.workflow();
-    if (currentWorkflow) {
-      this.openRunDialog(currentWorkflow);
+    // Use the already loaded workflow if available, otherwise fetch it (though it should be loaded)
+    if (this.workflow) {
+      this.openRunDialog(this.workflow);
     } else {
-      this.isLoading.set(true);
-      this.workflowService.getWorkflowById(id).subscribe({
-        next: workflow => {
-          const workflowModel = workflow as WorkflowModel;
-          this.isLoading.set(false);
-          this.workflow.set(workflowModel);
-          this.openRunDialog(workflowModel);
+      this.isLoading = true;
+      this.workflowService.getWorkflowById(this.workflowId).subscribe({
+        next: (workflow: any) => {
+          this.isLoading = false;
+          this.openRunDialog(workflow);
         },
         error: err => {
-          this.isLoading.set(false);
+          this.isLoading = false;
           handleErrorSnackbar(this.snackBar, err, 'Load workflow');
         },
       });
     }
   }
 
-  private openRunDialog(workflow: WorkflowModel): void {
-    const id = this.workflowId();
-    if (!id) return;
-
+  private openRunDialog(workflow: any): void {
     const userInputStep = workflow.steps?.find(
-      (s: WorkflowStep) => s.type === NodeTypes.USER_INPUT,
+      (s: any) => s.type === NodeTypes.USER_INPUT,
     );
 
     const dialogRef = this.dialog.open(RunWorkflowModalComponent, {
@@ -385,50 +200,37 @@ export class ExecutionHistoryComponent implements OnInit, OnDestroy {
 
     dialogRef.afterClosed().subscribe(result => {
       if (result) {
-        this.isLoading.set(true);
-        this.workflowService.executeWorkflow(id, result).subscribe({
-          next: res => {
-            this.isLoading.set(false);
-            const isQueued = res.status === WorkflowRunStatusEnum.QUEUED;
-            handleSuccessSnackbar(
-              this.snackBar,
-              isQueued ? 'Workflow run queued!' : 'Workflow execution started!',
-            );
-            this.loadRuns(true);
-          },
-          error: err => {
-            this.isLoading.set(false);
-            handleErrorSnackbar(this.snackBar, err, 'Workflow execution');
-          },
-        });
+        this.isLoading = true;
+        this.workflowService
+          .executeWorkflow(this.workflowId!, result)
+          .subscribe({
+            next: res => {
+              this.isLoading = false;
+              handleSuccessSnackbar(
+                this.snackBar,
+                'Workflow execution started!',
+              );
+              this.loadExecutions(true);
+              // Polling will be triggered by loadExecutions if ACTIVE
+            },
+            error: err => {
+              this.isLoading = false;
+              handleErrorSnackbar(this.snackBar, err, 'Workflow execution');
+            },
+          });
       }
     });
   }
 
   private startPolling(): void {
-    const id = this.workflowId();
-    const workspaceId = this.activeWorkspaceId();
-    if (
-      (this.pollingSubscription && !this.pollingSubscription.closed) ||
-      !id ||
-      workspaceId === null
-    ) {
-      return;
-    }
+    if (this.pollingSubscription || !this.workflowId) return;
 
-    const sub = new Subscription();
-    this.pollingSubscription = sub;
-    sub.add(
-      this.pollingService
-        .pollRuns(id, workspaceId, this.pageSize, this.selectedStatus())
-        .subscribe({
-          next: updatedRuns => this.handlePollingUpdate(updatedRuns),
-          error: err => console.error('Polling error', err),
-          complete: () => {
-            this.pollingSubscription = null;
-          },
-        }),
-    );
+    this.pollingSubscription = this.pollingService
+      .pollExecutions(this.workflowId)
+      .subscribe({
+        next: executions => this.handlePollingUpdate(executions),
+        error: err => console.error('Polling error', err),
+      });
   }
 
   private stopPolling(): void {
@@ -438,8 +240,8 @@ export class ExecutionHistoryComponent implements OnInit, OnDestroy {
     }
   }
 
-  private checkAndStartPolling(runs: WorkflowRunSummary[]): void {
-    const hasActive = runs.some(r => isNonTerminalRunStatus(r.status));
+  private checkAndStartPolling(executions: any[]): void {
+    const hasActive = executions.some(e => e.state === 'ACTIVE');
     if (hasActive) {
       this.startPolling();
     } else {
@@ -447,97 +249,24 @@ export class ExecutionHistoryComponent implements OnInit, OnDestroy {
     }
   }
 
-  private handlePollingUpdate(updatedRuns: WorkflowRunSummary[]): void {
-    if (!updatedRuns || updatedRuns.length === 0) return;
+  private handlePollingUpdate(updatedExecutions: any[]): void {
+    if (!updatedExecutions || updatedExecutions.length === 0) return;
 
-    const existing = this.runs();
-    const currentIds = new Set(existing.map(r => r.id));
-    const newRuns = updatedRuns.filter(r => !currentIds.has(r.id));
+    const currentIds = new Set(this.executions.map(e => e.id));
+    const newExecutions = updatedExecutions.filter(e => !currentIds.has(e.id));
 
-    const merged = existing.map(run => {
-      const updated = updatedRuns.find(u => u.id === run.id);
-      return updated ? updated : run;
+    // Update existing
+    this.executions = this.executions.map(exec => {
+      const updated = updatedExecutions.find(u => u.id === exec.id);
+      return updated ? updated : exec;
     });
 
-    this.runs.set(newRuns.length > 0 ? [...newRuns, ...merged] : merged);
-    const hasActive = updatedRuns.some(r => isNonTerminalRunStatus(r.status));
-    if (!hasActive) {
-      this.stopPolling();
-    }
-  }
-
-  private toRunRowViewModel(
-    run: WorkflowRunSummary,
-    returnUrl: string,
-  ): ExecutionRunRowViewModel {
-    const status = run.status;
-    const statusLabel = RUN_STATUS_LABELS[status] ?? status;
-
-    const queuePosition = run.queue_position ?? run.queuePosition ?? null;
-    const queuePositionLabel =
-      status === WorkflowRunStatusEnum.QUEUED &&
-      queuePosition !== null &&
-      queuePosition > 0
-        ? `#${queuePosition} in queue`
-        : null;
-
-    const queueReason = (run.queue_reason ??
-      run.queueReason ??
-      null) as QueueReason | null;
-    const queueReasonLabel =
-      status === WorkflowRunStatusEnum.QUEUED && queueReason
-        ? (QUEUE_REASON_LABELS[queueReason] ?? queueReason)
-        : null;
-
-    const attemptCount = run.attempt_count ?? run.attemptCount ?? 0;
-    const startedAt =
-      run.started_at ??
-      run.startedAt ??
-      run.created_at ??
-      run.createdAt ??
-      null;
-
-    let durationSeconds: number | null = run.duration ?? null;
-    const completedAt = run.completed_at ?? run.completedAt ?? null;
-    if (durationSeconds === null && startedAt && completedAt) {
-      const startMs = Date.parse(startedAt);
-      const endMs = Date.parse(completedAt);
-      if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs >= startMs) {
-        durationSeconds = Math.round((endMs - startMs) / 1000);
-      }
+    // Prepend new
+    if (newExecutions.length > 0) {
+      this.executions = [...newExecutions, ...this.executions];
     }
 
-    const lastErrorCategory =
-      run.last_error_category ?? run.lastErrorCategory ?? null;
-    const lastErrorDetail =
-      run.last_error_detail ?? run.lastErrorDetail ?? null;
-
-    const canResume = status === WorkflowRunStatusEnum.NEEDS_ATTENTION;
-    const canCancel =
-      status === WorkflowRunStatusEnum.QUEUED ||
-      status === WorkflowRunStatusEnum.RUNNING ||
-      status === WorkflowRunStatusEnum.STEP_FAILED ||
-      status === WorkflowRunStatusEnum.NEEDS_ATTENTION;
-
-    return {
-      id: run.id,
-      status,
-      statusLabel,
-      queuePositionLabel,
-      queueReasonLabel,
-      attemptCount,
-      startedAt,
-      durationSeconds,
-      lastErrorCategory,
-      lastErrorDetail,
-      canResume,
-      canCancel,
-      snapshotQueryParams: {
-        runId: run.id,
-        executionId: run.id,
-        returnUrl,
-      },
-      raw: run,
-    };
+    // Check continuously if we should stop
+    this.checkAndStartPolling(updatedExecutions);
   }
 }

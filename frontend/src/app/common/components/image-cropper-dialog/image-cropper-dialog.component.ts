@@ -65,16 +65,12 @@ interface AspectRatio {
   stringValue: string;
 }
 
-export interface ImageCropperDialogData {
+interface ImageCropperDialogData {
   imageFile?: File;
   imageUrl?: string;
   assetType?: AssetTypeEnum;
   aspectRatios?: AspectRatio[];
   enableUpscale?: boolean;
-  targetWorkspaceId?: number | null;
-  parentMediaItemId?: number;
-  parentMediaIndex?: number;
-  parentSourceAssetId?: number;
 }
 
 interface TextInputCanvas {
@@ -162,29 +158,24 @@ export class ImageCropperDialogComponent implements AfterViewInit, OnDestroy {
     data: {index: number; ref: ReferenceImage},
     referenceImages: ReferenceImage[],
     saveState: () => void,
-    targetWorkspaceId?: number | null,
   ): void {
     const previewUrl = data.ref?.previewUrl;
     if (!previewUrl) return;
 
-    ImageCropperDialogComponent.open(dialog, {
-      imageUrl: previewUrl,
-      targetWorkspaceId,
-      parentMediaItemId: data.ref.sourceMediaItem?.mediaItemId,
-      parentMediaIndex: data.ref.sourceMediaItem?.mediaIndex ?? 0,
-      parentSourceAssetId: data.ref.sourceAssetId,
-    }).subscribe(result => {
-      if (result && result.id) {
-        referenceImages[data.index] = {
-          ...referenceImages[data.index],
-          sourceAssetId: result.id,
-          sourceMediaItem: undefined,
-          previewUrl:
-            result.presignedUrl || result.presignedThumbnailUrl || previewUrl,
-        };
-        saveState();
-      }
-    });
+    ImageCropperDialogComponent.open(dialog, {imageUrl: previewUrl}).subscribe(
+      result => {
+        if (result && result.id) {
+          referenceImages[data.index] = {
+            ...referenceImages[data.index],
+            sourceAssetId: result.id,
+            sourceMediaItem: undefined,
+            previewUrl:
+              result.presignedUrl || result.presignedThumbnailUrl || previewUrl,
+          };
+          saveState();
+        }
+      },
+    );
   }
 
   constructor(
@@ -218,7 +209,7 @@ export class ImageCropperDialogComponent implements AfterViewInit, OnDestroy {
   private loadImage(): void {
     if (this.data.imageUrl && !this.data.imageFile) {
       this.loadingMessage = 'Loading image...';
-      this.sourceAssetService.downloadAssetBlob(this.data.imageUrl).subscribe({
+      this.http.get(this.data.imageUrl, {responseType: 'blob'}).subscribe({
         next: blob => {
           const file = new File([blob], 'remote-image.png', {
             type: blob.type || 'image/png',
@@ -270,7 +261,11 @@ export class ImageCropperDialogComponent implements AfterViewInit, OnDestroy {
   }
 
   private convertImageOnBackend(file: File): Observable<Blob> {
-    return this.sourceAssetService.convertImageToPng(file);
+    const formData = new FormData();
+    formData.append('file', file);
+    // Assumes you create a new backend endpoint for this
+    const convertUrl = `${environment.backendURL}/source_assets/convert-to-png`;
+    return this.http.post(convertUrl, formData, {responseType: 'blob'});
   }
 
   // --- Start: Add Event Handlers ---
@@ -523,11 +518,6 @@ export class ImageCropperDialogComponent implements AfterViewInit, OnDestroy {
             {type: 'image/png'},
           );
           callback(croppedFile);
-        } else {
-          console.error('Failed to generate image blob from canvas.');
-          if (this.imageFile) {
-            callback(this.imageFile);
-          }
         }
       }, 'image/png');
     }
@@ -644,36 +634,10 @@ export class ImageCropperDialogComponent implements AfterViewInit, OnDestroy {
     file: File,
     aspectRatio: string,
   ): Observable<SourceAssetResponseDto> {
-    const hasParent =
-      this.data.parentMediaItemId !== undefined ||
-      this.data.parentSourceAssetId !== undefined;
-    const isAnnotated =
-      this.activeMode() === ImageEditorMode.DRAW || this.canUndo();
-    const ratioSuffix =
-      aspectRatio && aspectRatio !== 'other' ? ` (${aspectRatio})` : '';
-    const actionSummary = hasParent
-      ? isAnnotated
-        ? `Cropped & annotated${ratioSuffix}`
-        : `Cropped${ratioSuffix}`
-      : undefined;
-
-    return this.sourceAssetService.uploadAsset(
-      file,
-      {
-        aspectRatio: aspectRatio,
-        scope: AssetScopeEnum.PRIVATE,
-        assetType: this.data.assetType || AssetTypeEnum.GENERIC_IMAGE,
-        ...(hasParent
-          ? {
-              parentMediaItemId: this.data.parentMediaItemId,
-              parentMediaIndex: this.data.parentMediaIndex,
-              parentSourceAssetId: this.data.parentSourceAssetId,
-              actionSummary,
-            }
-          : {}),
-      },
-      this.data.targetWorkspaceId ?? null,
-      null,
-    );
+    return this.sourceAssetService.uploadAsset(file, {
+      aspectRatio: aspectRatio,
+      scope: AssetScopeEnum.PRIVATE,
+      assetType: this.data.assetType || AssetTypeEnum.GENERIC_IMAGE,
+    });
   }
 }

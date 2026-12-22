@@ -13,18 +13,14 @@
 # limitations under the License.
 
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 
 
 class BulkDeleteItemDto(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     id: int
     type: str
 
 
 class BulkDeleteDto(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     items: list[BulkDeleteItemDto]
     workspace_id: int

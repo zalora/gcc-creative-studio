@@ -16,26 +16,16 @@
 
 import {Injectable} from '@angular/core';
 import {
-  HttpContextToken,
-  HttpErrorResponse,
-  HttpEvent,
-  HttpHandler,
-  HttpInterceptor,
   HttpRequest,
+  HttpHandler,
+  HttpEvent,
+  HttpInterceptor,
+  HttpErrorResponse,
 } from '@angular/common/http';
-import {EMPTY, Observable, throwError} from 'rxjs';
-import {catchError, defaultIfEmpty, switchMap} from 'rxjs/operators';
+import {Observable, throwError} from 'rxjs';
+import {catchError, switchMap} from 'rxjs/operators';
 import {AuthService} from './common/services/auth.service';
-import {
-  SessionSupersededError,
-  UNAUTHORIZED_ORG_DETAIL,
-  markSessionHandled,
-  renewAfterUnauthorizedWithHandling$,
-  toAuthRenewalError,
-} from './common/services/auth-token.utils';
 import {environment} from '../environments/environment';
-
-const RETRIED_AFTER_401 = new HttpContextToken<boolean>(() => false);
 
 @Injectable()
 export class AuthInterceptor implements HttpInterceptor {
@@ -45,96 +35,30 @@ export class AuthInterceptor implements HttpInterceptor {
     request: HttpRequest<unknown>,
     next: HttpHandler,
   ): Observable<HttpEvent<unknown>> {
-    const isBackendUrl =
-      (request.url.startsWith('/') && !request.url.startsWith('//')) ||
-      (environment.backendURL.startsWith('http') &&
-        request.url.startsWith(environment.backendURL));
-    if (!isBackendUrl || request.headers.has('Authorization')) {
-      return next.handle(request);
-    }
-
+    // Asynchronously get a valid token. This will use the cache or trigger a silent refresh.
     return this.authService.getValidIdentityPlatformToken$().pipe(
-      defaultIfEmpty(null),
       switchMap(token => {
-        if (!token) {
-          return EMPTY;
-        }
+        // Token was retrieved successfully. Clone the request and add the auth header.
         const authorizedRequest = request.clone({
           setHeaders: {Authorization: `Bearer ${token}`},
         });
-        return next.handle(authorizedRequest).pipe(
-          catchError(httpError => {
-            if (this.shouldRetryUnauthorized(httpError, request)) {
-              return this.retryAfterUnauthorized(
-                request,
-                next,
-                token,
-                httpError,
-              );
-            }
-            return throwError(() => httpError);
-          }),
-        );
+        return next.handle(authorizedRequest);
       }),
       catchError(error => {
-        // Non-HTTP errors come from session renewal failures in AuthService.
+        // If the error is NOT an HttpErrorResponse, it's a token refresh failure
+        // from our AuthService. In this case, the session is invalid, and we should log out.
         if (!(error instanceof HttpErrorResponse)) {
-          const renewalError = toAuthRenewalError(error);
-          if (!(renewalError instanceof SessionSupersededError)) {
-            console.error(
-              'AuthInterceptor: Session expired and could not be renewed.',
-              renewalError.message,
-            );
-          }
-          this.authService.onSessionRenewalFailed(undefined, renewalError);
-          return throwError(() => markSessionHandled(renewalError));
+          console.error(
+            'AuthInterceptor: Session expired and could not be refreshed. Logging out.',
+            error,
+          );
+          void this.authService.logout();
         }
+
+        // Otherwise, it's a backend API error (e.g., 404, 500). We should NOT log out.
+        // We just re-throw the original HttpErrorResponse so the calling service
+        // (e.g., UserService) can handle it and display an appropriate error message.
         return throwError(() => error);
-      }),
-    );
-  }
-
-  private shouldRetryUnauthorized(
-    error: unknown,
-    request: HttpRequest<unknown>,
-  ): error is HttpErrorResponse {
-    if (!(error instanceof HttpErrorResponse) || error.status !== 401) {
-      return false;
-    }
-    if (request.context.get(RETRIED_AFTER_401)) {
-      return false;
-    }
-    return error.error?.detail !== UNAUTHORIZED_ORG_DETAIL;
-  }
-
-  private retryAfterUnauthorized(
-    request: HttpRequest<unknown>,
-    next: HttpHandler,
-    rejectedToken: string,
-    original401: HttpErrorResponse,
-  ): Observable<HttpEvent<unknown>> {
-    return renewAfterUnauthorizedWithHandling$(
-      this.authService,
-      rejectedToken,
-      'AuthInterceptor: Session renewal after 401 failed.',
-    ).pipe(
-      catchError(() => throwError(() => markSessionHandled(original401))),
-      switchMap(freshToken => {
-        const retried = request.clone({
-          setHeaders: {Authorization: `Bearer ${freshToken}`},
-          context: request.context.set(RETRIED_AFTER_401, true),
-        });
-        return next.handle(retried).pipe(
-          catchError((retryErr: unknown) => {
-            if (
-              retryErr instanceof HttpErrorResponse &&
-              retryErr.status === 401
-            ) {
-              this.authService.recordRejectedRenewedToken(freshToken);
-            }
-            return throwError(() => retryErr);
-          }),
-        );
       }),
     );
   }

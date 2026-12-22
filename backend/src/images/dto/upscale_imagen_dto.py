@@ -16,12 +16,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
-from src.common.base_dto import (
-    NANO_BANANA_3_MODEL_ALIASES,
-    BaseDto,
-    GenerationModelEnum,
-    MimeTypeEnum,
-)
+from src.common.base_dto import BaseDto, GenerationModelEnum, MimeTypeEnum
 
 
 class UpscaleImagenDto(BaseDto):
@@ -30,7 +25,7 @@ class UpscaleImagenDto(BaseDto):
     """
 
     generation_model: GenerationModelEnum = Field(
-        default=GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
+        default=GenerationModelEnum.IMAGEN_4_UPSCALE_PREVIEW,
         description="Model used for image generation.",
     )
     user_image: str = Field(
@@ -63,28 +58,17 @@ class UpscaleImagenDto(BaseDto):
       with finer details and less noise.""",
     )
 
-    @field_validator("generation_model", mode="before")
-    @classmethod
-    def normalize_generation_model(cls, value: object) -> object:
-        if (
-            isinstance(value, str)
-            and value.strip().lower() in NANO_BANANA_3_MODEL_ALIASES
-        ):
-            return GenerationModelEnum.GEMINI_NANO_BANANA_3
-        return value
-
     @field_validator("generation_model")
     def validate_imagen_generation_model(
         cls,
         value: GenerationModelEnum,
     ) -> GenerationModelEnum:
-        """Ensures that only supported generation models for upscaling are used."""
-        valid_models = [
-            GenerationModelEnum.GEMINI_3_1_FLASH_IMAGE,
-            GenerationModelEnum.GEMINI_NANO_BANANA_3,
+        """Ensures that only supported generation models for imagen are used."""
+        valid_video_ratios = [
+            GenerationModelEnum.IMAGEN_4_UPSCALE_PREVIEW,
         ]
-        if value not in valid_models:
-            raise ValueError("Invalid generation model for upscaling.")
+        if value not in valid_video_ratios:
+            raise ValueError("Invalid generation model for imagen.")
         return value
 
     @field_validator("mime_type")
@@ -96,16 +80,4 @@ class UpscaleImagenDto(BaseDto):
         ]
         if value not in valid_mime_types:
             raise ValueError("Invalid mime type for imagen.")
-        return value
-
-    @field_validator("image_preservation_factor")
-    def validate_imagen_preservation_factor(
-        cls,
-        value: float | None,
-    ) -> float | None:
-        """Ensures that image_preservation_factor is between 0.0 and 1.0."""
-        if value is not None and not (0.0 <= value <= 1.0):
-            raise ValueError(
-                "image_preservation_factor must be between 0.0 and 1.0."
-            )
         return value
